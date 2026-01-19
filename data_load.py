@@ -1,10 +1,10 @@
-
-from torch import nn
 import torch
 from torch.utils.data import Dataset
 import h5py
 import numpy as np
 from einops import rearrange
+from utils import UnetGenerator, Critic,Critic_fourier
+import os
 
 class ImageDataset_h5D(Dataset):
     def __init__(self,file_path,device, lattice_size, datasize, nmb_labels = 0):
@@ -71,7 +71,7 @@ class ImageDataset_h5D(Dataset):
             return input_defects, input_spins
         
 
-#TODO: code duplication, if elif cases dont make a difference I think?
+
 def create_dataset(trainings_data_path, data_config, device):
 
     if data_config['temperature_label_nmb'] > 0:
@@ -81,3 +81,106 @@ def create_dataset(trainings_data_path, data_config, device):
 
     dataloader = torch.utils.data.DataLoader(dataset, batch_size=data_config['batchsize'], shuffle=True)
     return dataloader
+
+def datapath_generation(model_path, configuration_attributes_dict):
+    c_cfg = configuration_attributes_dict['critic_config']
+    g_cfg = configuration_attributes_dict['generator_config']
+    d_cfg = configuration_attributes_dict['data_config']
+    t_cfg = configuration_attributes_dict['training_config']
+    # Alias for readability (optional, but highly recommended)
+    cfg = configuration_attributes_dict
+
+    full_path_name = ""
+
+    # 1. General & Optimizer
+    full_path_name += f"/{d_cfg['temperature']}_temp_{d_cfg['temperature_label_nmb']}_labels_{t_cfg['optimizer']}_{t_cfg['optimizer_parameter']}"
+
+    full_path_name += f"_change_epoch_{t_cfg['change_epoch']}_gp_factor_{t_cfg['alpha_gradient_penalty']}_nmb_crit_gen_{t_cfg['nmb_crit_gen']}"
+
+    # 2. Generator Arch
+    full_path_name += f"/gen_down_{g_cfg['downsampling']}_up_{g_cfg['upsampling']}_batchnorm_{g_cfg['batchnorm']}{g_cfg['activation_function']}_{g_cfg['activation_function_slope']}"
+
+    # 3. Critic Arch
+    full_path_name += f"/crit_norm_{c_cfg['norm']}_input_noise_{c_cfg['input_noise']}_dropout_{c_cfg['dropout']}{c_cfg['activation_function']}_{c_cfg['activation_function_slope']}"
+
+    # 4. Learning Rates
+    full_path_name += f"/gen_LR_start_{t_cfg['gen_LR_start']}_changed_{t_cfg['gen_LR_changed']}_crit_LR_start_{t_cfg['crit_LR_start']}_changed_{t_cfg['crit_LR_changed']}"
+
+    # 5. Blur
+    full_path_name += f"/gaussian_blur_{t_cfg['gaussian_blur']}"
+
+    # 6. Depth & Defects
+    full_path_name += f"/maxfeat_{g_cfg['max_feature_map']}_batchsize_{d_cfg['batchsize']}_depth_{g_cfg['add_depth']}_{t_cfg['defect_loss_type']}_{t_cfg['defect_loss_factor']}"
+
+    # 7. Critic Depth
+    full_path_name += f"/critic_4depth_maxfeat_{c_cfg['max_feature_map']}_depth_{c_cfg['add_depth']}"
+
+    # 8. Regularization & Noise (Note the trailing slash / at the end)
+    full_path_name += f"/gen_normlayer_{g_cfg['norm_layer']}_AdaInstart_{g_cfg['adaIn_start']}_gen_regul_{g_cfg['adaIn_regularizer']}_extranoise_{t_cfg['extra_noise']}_inception_5_avg_{g_cfg['conv_after_upsample']}_fourier_{c_cfg['fourier_log']}/"
+
+    # 9. Conditionals
+    if g_cfg['res']:
+        full_path_name += "/res_gen_"
+
+    if c_cfg['res']:
+        full_path_name += "res_critic/"
+
+    os.makedirs(model_path + 'WGAN_checks'+full_path_name, exist_ok=True) #+full_path_name
+    os.makedirs(model_path + 'Generated_Data_check'+full_path_name, exist_ok=True) #+full_path_name
+
+    return full_path_name
+
+def create_models(generator_config, critic_config,gaussian_blur_params, lattice_size, extra_noise):
+    
+    if gaussian_blur_params[0] > 0. and gaussian_blur_params[1] > 0.:
+        gaussian_blur = True
+
+    generator = UnetGenerator(conv_after_upsample=generator_config['conv_after_upsample'],gaussian_blur_params=gaussian_blur,gaussian_blur=gaussian_blur,res = generator_config['res'],numb_temp_labels=generator_config['temperature_label_nmb'],
+                                  activation_function = generator_config['activation_function'],activationfunction_parameter=generator_config['activation_function_slope'],
+                                  calc_depth=generator_config['add_depth'],max_feature_map=generator_config['max_feature_map'],downsampling = generator_config['downsampling'],
+                                  batchnorm=generator_config['batchnorm'], upsampling = generator_config['upsampling'],
+                                  norm_layer = generator_config['norm_layer'], alpha = generator_config['adaIn_regularizer'], AdaIn_start =generator_config['adaIn_start'],
+                                  extra_noise=extra_noise
+        )
+    critic = Critic(max_feat = critic_config['max_feature_map'],calc_depth=critic_config['add_depth'],use_droput=critic_config['dropout'],norm_layer=critic_config['norm'],numb_temp_labels=critic_config['temperature_label_nmb'], input_size=lattice_size,activation_function = critic_config['activation_function'],activationfunction_parameter=critic_config['activation_function_slope'],
+                            res = critic_config['res'])
+    
+    
+    if critic_config['double_critic'] and critic_config['identical_config']:
+        critic_fourier = Critic(max_feat = critic_config['max_feature_map'],calc_depth=critic_config['add_depth'],use_droput=critic_config['dropout'],norm_layer=critic_config['norm'],numb_temp_labels=critic_config['temperature_label_nmb'], input_size=lattice_size,activation_function = critic_config['activation_function'],activationfunction_parameter=critic_config['activation_function_slope'],
+                                res = critic_config['res'])
+    
+    elif critic_config['double_critic'] and not critic_config['identical_config']:
+        critic_fourier = Critic_fourier(max_feat = critic_config['max_feature_map'],calc_depth=critic_config['add_depth'],use_droput=critic_config['dropout'],norm_layer=critic_config['norm'],numb_temp_labels=critic_config['temperature_label_nmb'], 
+                                        input_size=lattice_size,activation_function = critic_config['activation_function'],activationfunction_parameter=critic_config['activation_function_slope'],
+                                res = critic_config['res'],label_projection=critic_config['label_projection'],pre_decoding = critic_config['pre_decoding'],pos_norm=critic_config['pos_norm'],log_type=critic_config['log_type'],spectral_norm=critic_config['spectral_norm'],fouier_power_spectrum =critic_config['fouier_power_spectrum'],fourier_in_forward= critic_config['fourier_in_forward'])
+                 #TODO batch include, include params in config file
+    else:
+        critic_fourier = None
+    
+    return generator, critic, critic_fourier
+
+
+def load_models(model_path, name_path,train_config,critic_config,device):
+    start_epoch = train_config['start_epoch']
+    change_epoch = train_config['change_epoch']
+    if start_epoch <=change_epoch:#same as change in LR
+        ###load in saved models:
+        generator = torch.load(model_path + name_path +'/Generator_check_{}.pth'.format(start_epoch)).to(device)
+        critic = torch.load(model_path + name_path +'/Critic_check_{}.pth'.format(start_epoch)).to(device)
+        if critic_config['double_critic']:
+            critic_fourier = torch.load(model_path + name_path +'/Critic_fourier_check_{}.pth'.format(start_epoch)).to(device)
+        else:
+            critic_fourier = None
+
+
+    elif start_epoch > change_epoch:
+        generator = torch.load(model_path + name_path +'/Generator_check_{}.pth'.format(start_epoch)).to(device)
+        critic = torch.load(model_path + name_path +'/Critic_check_{}.pth'.format(start_epoch)).to(device)
+        if critic_config['double_critic']:
+            critic_fourier = torch.load(model_path + name_path +'/Critic_fourier_check_{}.pth'.format(start_epoch)).to(device)
+        else:
+            critic_fourier = None
+
+    return generator, critic, critic_fourier
+

@@ -450,7 +450,8 @@ class Critic(nn.Module):
         return x
     
 
-    def gradient_penalty(self, real_data, fake_data, base_input, labels=None ,device=device):
+    def gradient_penalty(self, real_data, fake_data, base_input, labels=None):
+        device = real_data.device
         alpha = torch.rand(real_data.shape[0], 1, 1, 1).to(device)
         interpolates = (alpha * real_data + ((1 - alpha) * fake_data)).requires_grad_(True)
         d_interpolates = self.forward(interpolates, base_input,labels=labels)
@@ -467,7 +468,272 @@ class Critic(nn.Module):
         gradient_penalty = ((gradients.norm(2, dim=1) - 1) ** 2).mean()
         return gradient_penalty
    
+class Critic_fourier(nn.Module):
+    def __init__(self,label_projection=False,pre_decoding = False,pos_norm=False,log_type='log_10',spectral_norm=False,fouier_power_spectrum =False,fourier_in_forward= False,max_feat=3,
+                 smaller_output_size = True,calc_depth =0,input_size=16,input_chan=2,norm_layer = 'None',with_extra_depth = True,
+                 use_droput = 0,numb_temp_labels = 0,embedding_dim=100, activationfunction_parameter = 0.01,activation_function='leaky_Relu',res= True,batch=False):
+        super(Critic_fourier, self).__init__()
+        ## no instance norm ! when at all use spectral norm
+        ##interpol in real space
+        # might use log_e not log_10
+        ##leaky relu 0.2 ??
+        ##LR scheduler
+        self.pre_decoding = pre_decoding
+        self.fourier_in_forward = fourier_in_forward
+        self.fourier_pwd_spec = fouier_power_spectrum
+        self.log_type = log_type
+        self.pos_norm = pos_norm
+        self.input_size = input_size
+        self.label_projection = label_projection
+        
+        self.res= res
+        if smaller_output_size:
+
+            stride = 2
+
+            self.output_size = 1##should not be hard coded
+        else:
+
+            stride = 1
+
+            self.output_size = input_size
+    
+        self.nmb_temp_labels = numb_temp_labels
+
+        self.critic_layers = nn.ModuleList()
+        
+        self.residual_layers = nn.ModuleList()
+        
+
+
+        ##if batch:
+        ##    input_chan += 2*2 #two from channels and two from batches
+        if activation_function == 'leaky_Relu':
+            activationfunction = nn.LeakyReLU(negative_slope=activationfunction_parameter,inplace=True)
+        elif activation_function == 'Relu':
+            activationfunction = nn.ReLU(inplace=True)
+        elif activation_function == 'PRelu':
+            activationfunction = nn.PReLU(init=activationfunction_parameter)
+
+
+            
+        if not fouier_power_spectrum:
+            input_chan += 2
+
+
+
+
+        
+
+        if max_feat == 2:
+
+            feature_map_list = [1*64,1*64,2*64,2*64,2*64]
+
+        elif max_feat == 3:
+
+
+            feature_map_list = [1*64,1*64,2*64,3*64,3*64]#[64,64,128,128]##should not be hard coded
+            
+        elif max_feat == 4:
+
+
+            ##feature_map_list = [input_chan,64*16,64*16,64*8,64*8,64*4,64*4]#[64,64,128,128]##should not be hard coded
+            feature_map_list = [1*64,1*64,2*64,4*64,4*64]#[input_chan*self.input_size*self.input_size,64*16,64*8,64*4,64*2,64*1]#[64,64,128,128]##should not be hard coded
+
+        self.nums_down = int(len(feature_map_list))-1
+
+
+        if norm_layer == 'instance':
+            self.norm = True
+        else:
+            self.norm = False
+            
+        if self.pre_decoding:
+            import copy
+            
+            input_pre = 2
+            
+            if not fouier_power_spectrum:
+                input_pre += 2
+
+            pre_spins_list = []
+            
+            
+            if spectral_norm:
+                pre_spins_list.append(nn.utils.spectral_norm(nn.Conv2d(input_pre,feature_map_list[0]//2, kernel_size=3, stride=1, padding=1, padding_mode ='zeros')))
+                pre_spins_list.append(activationfunction)
+                pre_spins_list.append(nn.utils.spectral_norm(nn.Conv2d(feature_map_list[0]//2,feature_map_list[0]//2, kernel_size=3, stride=1, padding=1, padding_mode ='zeros')))
+                pre_spins_list.append(activationfunction)
+            else:
+                
+                pre_spins_list.append(nn.Conv2d(input_pre,feature_map_list[0]//2, kernel_size=3, stride=1, padding=1, padding_mode ='zeros'))
+                
+                pre_spins_list.append(activationfunction)
+                pre_spins_list.append(nn.Conv2d(feature_map_list[0]//2,feature_map_list[0]//2, kernel_size=3, stride=1, padding=1, padding_mode ='zeros'))
+                
+                pre_spins_list.append(activationfunction)
+
+            self.pre_spins = nn.Sequential(*pre_spins_list)
+            
+            pre_defect_list = []
+            
+            pre_defect_list.append(nn.Conv2d(1,feature_map_list[0]//2, kernel_size=3, stride=1, padding=1, padding_mode ='circular'))   
+            pre_defect_list.append(activationfunction)
+            pre_defect_list.append(nn.Conv2d(feature_map_list[0]//2,feature_map_list[0]//2, kernel_size=3, stride=1, padding=1, padding_mode ='circular'))    
+            pre_defect_list.append(activationfunction)
+            
+            self.pre_defects = nn.Sequential(*pre_defect_list)
+            
+            
+            
+            
+            
+            input_chan = feature_map_list[0]
+        else:
+            input_chan += 1 #this need original inpur channel to be two (now +1 because of the defect positions)
+            
+        if self.nmb_temp_labels > 0:
+
+            self.label = nn.Sequential(nn.Embedding(numb_temp_labels, 1*self.input_size*self.input_size, max_norm=1))#max_numb_labels_really,num_labels_xy
+            ##nn.Linear(embedding_dim,1*self.input_size*self.input_size))
+            if not self.label_projection:
+                input_chan += 1
+        else:
+            self.label = None
+            
+        self.input_cha = input_chan
+        #critic_list.append(InceptionConv2d(input_chan if i == 0 else feature_map_list[i], feature_map_list[i+1], kernel_size=3, stride=stride, padding=1, padding_mode ='circular'))
+        for i in range(self.nums_down):
+
+            critic_list = []
+            if i == 0:
+                critic_list.append(nn.Conv2d(input_chan, feature_map_list[0], kernel_size=3, stride=1, padding=1, padding_mode = 'zeros'))
+            
+            ##fourier_list = []
+            
+
+
+            
+            ##critic_list.append(InceptionConv2d(feature_map_list[i], feature_map_list[i+1], kernel_size=3, stride=1, padding=1, padding_mode = 'zeros' if fourier else 'circular' ))
+            
+            
+            #critic_list.append(InceptionConv2d(input_chan if i == 0 else feature_map_list[i], feature_map_list[i+1], kernel_size=3, stride=1, padding=1, padding_mode ='circular'))
+            #critic_list.append(nn.Conv2d(input_chan if i == 0 else feature_map_list[i], feature_map_list[i+1], kernel_size=3, stride=1, padding=1, padding_mode ='circular'))
+            #critic_list.append(activationfunction)
+
+            #average pool with stride 2
+
+            if i < self.nums_down-1 and spectral_norm:
+
+                critic_list.append(nn.utils.spectral_norm(nn.Conv2d(feature_map_list[i],feature_map_list[i+1], kernel_size=3, stride=2, padding=1, padding_mode ='zeros')))
+            
+            else:
+                critic_list.append(nn.Conv2d(feature_map_list[i],feature_map_list[i+1], kernel_size=3, stride=2, padding=1, padding_mode ='zeros'))
+            critic_list.append(activationfunction)
+            
+            if self.res and i<self.nums_down-1:##Warning: not res and extra depth together !
+                self.residual_layers.append(ResidualBlock(feature_map_list[i+1], feature_map_list[i+1],res_block=res,critic= True, use_instancenorm=(self.norm and i < self.nums_down-1),fourier=True))
+
+
+            critic_decoder = nn.Sequential(
+                *critic_list
+            )
+
+            self.critic_layers.append(critic_decoder)
+            
+
+
+        if use_droput > 0:
+
+            self.dropout = nn.Dropout(use_droput)
+
+            self.fc = nn.Sequential(self.dropout,nn.Linear(feature_map_list[-1]*self.output_size*self.output_size, 1))
+
+        else:
+
+            self.fc = nn.Linear(feature_map_list[-1]*self.output_size*self.output_size, 1) #+2 because of the concatnated fourier trafo part real + imag
+
+
+
+    def gradient_penalty(self, real_data, fake_data, base_input, labels=None):
+        device = real_data.device
+        alpha = torch.rand(real_data.shape[0], 1, 1, 1).to(device)
+        interpolates = (alpha * real_data + ((1 - alpha) * fake_data)).requires_grad_(True)
+        ##print('fak',fake_data.shape)
+        ##print('real',real_data.shape)
+        ##print('int',interpolates.shape)
+        d_interpolates = self.forward(interpolates, base_input,labels=labels)
+        
+        ##print(d_interpolates)
+        fake = torch.ones(real_data.shape[0], 1).to(device)
+        gradients = torch.autograd.grad(
+            outputs=d_interpolates,
+            inputs=interpolates,
+            grad_outputs=fake,
+            create_graph=True,
+            retain_graph=True,
+            only_inputs=True,
+        )[0]
+        gradients = gradients.view(gradients.shape[0], -1)
+        gradient_penalty = ((gradients.norm(2, dim=1) - 1) ** 2).mean()
+        return gradient_penalty
    
+
+    def forward(self, x, base_input, labels=None):
+        
+        ##should include fourier tranfsorm here so that the interpolation in gradient penalty can be done in real space 
+        #spectral norm ?
+        ##adding the projection of  embedding of temperature at the end makes sense ? 
+        if self.fourier_in_forward:
+            x = fourier_input(x,pos_norm = self.pos_norm,log=self.log_type,pwd_spect = self.fourier_pwd_spec )
+            ##print('after_fourier',x.shape)
+        ##print(self.input_cha)
+        ## initial convs:
+        
+        if self.pre_decoding:
+            
+            x = self.pre_spins(x)
+            y = self.pre_defects(base_input)
+            
+            x = torch.cat((x, y), dim=1)
+            
+        else:
+            x = torch.cat((x, base_input), dim=1)
+            
+        
+        if self.nmb_temp_labels > 0 and not self.label_projection:
+
+
+            labels_output = self.label(labels)
+            labels_output = labels_output.view(-1,1,self.input_size,self.input_size)
+
+
+            x = torch.cat((x, labels_output.float()), dim=1)
+
+        ##else:
+        ##    x = torch.cat((x, base_input), dim=1)
+        
+        ##x = torch.flatten(x, start_dim = 1, end_dim=-1) #flatten
+        ##print(x.shape)
+        
+
+        for i in range(self.nums_down):
+            x = self.critic_layers[i](x)
+            ##print(i,x.shape)
+
+        #print(x.size())
+        x = x.view(x.size(0), -1)
+        
+        
+        x = self.fc(x)#should be size (-1,1)
+        if self.label_projection and self.nmb_temp_labels > 0:
+            
+            labels_output = self.label(labels).reshape(-1,self.input_size*self.input_size)
+            projection = (x * labels_output).sum(dim=1, keepdim=True)
+            x = x+projection
+            
+        return x    #should be size (-1,1) or better (-1) right ?
+       
 class CircularPad2d(nn.Module):
     def __init__(self, padding=(1,1,1,1)):
         super(CircularPad2d, self).__init__()
@@ -788,3 +1054,21 @@ class AddGaussianNoise(object):#Need extra decay of noice
 
     def __repr__(self):
         return self.__class__.__name__ + '(mean={0}, std={1})'.format(self.mean, self.std)
+    
+def fourier_input(input_tensor,log=False):
+    input_tensor = torch.fft.fft2(input_tensor)
+    input_tensor = torch.fft.fftshift(input_tensor)
+    input_tensor = torch.abs(input_tensor)**2
+    if log == 'log_10':
+        input_tensor = torch.log10(input_tensor +1.)
+    elif log == 'log_e': #should make no difference but does?
+        input_tensor = torch.log(input_tensor +1.)
+    else:
+        raise ValueError('No Log?')
+    input_tensor = 2*(input_tensor/torch.max(input_tensor)-0.5)
+    
+    ##take log(1+x) of this 
+    
+    ##print(torch.max(input_tensor), torch.min(input_tensor))
+    
+    return input_tensor

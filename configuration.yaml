@@ -29,6 +29,12 @@
         "fourier_log":"log_10",
         "res": True,
         "batch_norm":0,
+        'label_projection':False,
+        'pre_decoding':False,
+        'pos_norm':False,
+        'spectral_norm':False,
+        'fouier_power_spectrum':False,  
+        'fourier_in_forward':False,
     },
 
     "data_config" : {
@@ -59,6 +65,8 @@
         "LR_gen_start":1e-4,# 1e-3, 1e-4
         "LR_gen_changed":1e-4,# 1e-3, 1e-4 
         "start_epoch":0,
+        "save_interval":10,
+        "crtic_factor":0.5,
     }
 }
                 
